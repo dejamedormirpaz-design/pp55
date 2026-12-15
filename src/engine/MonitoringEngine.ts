@@ -53,6 +53,10 @@ export class MonitoringEngine {
     return this.phonesLevel;
   }
 
+  public isSettled(): boolean {
+    return this.smoothedPhones === this.phonesLevel;
+  }
+
   public selectMonitorOutputValues(
     remixL: number,
     remixR: number,

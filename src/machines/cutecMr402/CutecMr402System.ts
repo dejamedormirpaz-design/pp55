@@ -133,6 +133,16 @@ export function formatCutecMechanicalCounter(
   return String(wrapped).padStart(3, '0');
 }
 
+function isAudioBufferSilent(buf: Float32Array | null | undefined, count: number): boolean {
+  if (!buf || count <= 0) return true;
+  const len = Math.min(count, buf.length);
+  for (let i = 0; i < len; i++) {
+    const v = buf[i];
+    if (!(v <= 1e-12 && v >= -1e-12)) return false;
+  }
+  return true;
+}
+
 export interface CutecMr402BlockInput {
   extInputs: readonly [
     Float32Array | null,
@@ -339,6 +349,8 @@ export class CutecMr402System {
   private headCoupler: PhysicalTapeHeadCoupler | null = null;
   private primaryWriteProtected = false;
   private automationEvaluator: AutomationCurveEvaluator | null = null;
+  private silentDecayFrames = 0;
+  private lastBlockIdleFastPath = false;
 
   private readonly crosstalkLin: number;
   private readonly eraseResidualLinear: number;
@@ -543,6 +555,11 @@ export class CutecMr402System {
 
   public setHeadCoupler(coupler: PhysicalTapeHeadCoupler | null): void {
     this.headCoupler = coupler;
+    this.silentDecayFrames = 0;
+  }
+
+  public wasIdleFastPath(): boolean {
+    return this.lastBlockIdleFastPath;
   }
 
   public getRecordHeadStage(trackIndex: number): CutecMr402RecordHeadStage | null {
@@ -555,10 +572,12 @@ export class CutecMr402System {
 
   public setPrimaryWriteProtected(protectedFlag: boolean): void {
     this.primaryWriteProtected = Boolean(protectedFlag);
+    this.silentDecayFrames = 0;
   }
 
   public setAutomationEvaluator(evaluator: AutomationCurveEvaluator | null): void {
     this.automationEvaluator = evaluator;
+    this.silentDecayFrames = 0;
   }
 
   public isRemotePunchActive(): boolean {
@@ -567,6 +586,7 @@ export class CutecMr402System {
 
   public triggerRecordInterlockFlash(): void {
     this.recordInterlockFlashSamples = Math.round(this.sampleRate * 0.85);
+    this.silentDecayFrames = 0;
   }
 
   public setPhonesLevel(level01: number, immediate = false): void {
@@ -579,6 +599,7 @@ export class CutecMr402System {
       this.phonesLevelSmoothed = clamped;
       this.phonesGainCached = clamped <= 0.005 ? 0 : Math.pow(clamped / 0.7, 1.5);
     }
+    this.silentDecayFrames = 0;
   }
 
   public setCassetteProfile(
@@ -594,6 +615,7 @@ export class CutecMr402System {
     for (let t = 0; t < 4; t++) {
       this.tapeStages[t].configure(formulationId, biasOffset, coercivityRetention, 70);
     }
+    this.silentDecayFrames = 0;
   }
 
   public reset(): void {
@@ -625,6 +647,8 @@ export class CutecMr402System {
     this.lastLineOutRms.fill(0);
     this.lastMixdownOutRms.fill(0);
     this.lastPhonesOutRms.fill(0);
+    this.silentDecayFrames = 0;
+    this.lastBlockIdleFastPath = false;
   }
 
   private createEqualizerInstance(eqConfig?: EqualizerHardwareConfig): ChannelEqualizer {
@@ -786,6 +810,7 @@ export class CutecMr402System {
         this.updatePanCache(i, this.panSmoothed[i]);
       }
     }
+    this.silentDecayFrames = 0;
   }
 
   public isChannelRecordStatus(trackIdx: number): boolean {
@@ -857,6 +882,11 @@ export class CutecMr402System {
       this.lastMixdownOutRms[1] = 0;
       this.lastPhonesOutRms[0] = 0;
       this.lastPhonesOutRms[1] = 0;
+      this.lastBlockIdleFastPath =
+        this.channelVuAccumulators[0].isSettled() &&
+        this.channelVuAccumulators[1].isSettled() &&
+        this.channelVuAccumulators[2].isSettled() &&
+        this.channelVuAccumulators[3].isSettled();
       return this.blockOutputScratch;
     }
 
@@ -888,6 +918,63 @@ export class CutecMr402System {
     const routing = input.routingEngine;
     const evaluator = this.automationEvaluator;
     const hasAutoLanes = Boolean(evaluator && evaluator.hasActiveLanes());
+
+    this.transport.fillSnapshot(this.trSnapScratch);
+    let smoothAndMetersSettled =
+      this.masterFaderSmoothed === this.masterFaderTarget &&
+      this.phonesLevelSmoothed === this.phonesLevelTarget;
+    if (smoothAndMetersSettled) {
+      for (let t = 0; t < 4; t++) {
+        if (
+          this.recLevelSmoothed[t] !== this.recLevelTargets[t] ||
+          this.outLevelSmoothed[t] !== this.outLevelTargets[t] ||
+          this.panSmoothed[t] !== this.panTargets[t] ||
+          this.preamps[t].isOverloadLedLit() ||
+          !this.channelVuAccumulators[t].isSettled()
+        ) {
+          smoothAndMetersSettled = false;
+          break;
+        }
+      }
+    }
+    const idleEligible =
+      this.trSnapScratch.state === 'STOP' &&
+      this.trSnapScratch.headEngagement <= 1e-4 &&
+      Math.abs(this.trSnapScratch.linearVelocityMetersPerSec) <= 1e-7 &&
+      isAudioBufferSilent(in0, count) &&
+      isAudioBufferSilent(in1, count) &&
+      isAudioBufferSilent(in2, count) &&
+      isAudioBufferSilent(in3, count) &&
+      !hasAutoLanes &&
+      !routing?.hasPendingActivity() &&
+      smoothAndMetersSettled;
+
+    if (idleEligible && this.silentDecayFrames >= 512) {
+      this.outMixL.fill(0, 0, count);
+      this.outMixR.fill(0, 0, count);
+      this.outPreMasterL.fill(0, 0, count);
+      this.outPreMasterR.fill(0, 0, count);
+      this.outPhonesL.fill(0, 0, count);
+      this.outPhonesR.fill(0, 0, count);
+      for (let t = 0; t < 4; t++) {
+        this.outLine[t].fill(0, 0, count);
+        this.outInputMeters[t].fill(0, 0, count);
+        this.outChannelVuFeed[t].fill(0, 0, count);
+        this.outRecordMeters[t].fill(0, 0, count);
+        this.outTapePlaybackMeters[t].fill(0, 0, count);
+        this.activeRecTracksScratch[t] = false;
+        this.lastWrittenIdx[t] = -1;
+        this.lastErasedIdx[t] = -1;
+        this.lastLineOutRms[t] = 0;
+      }
+      this.bounceHfCompActiveLastBlock = false;
+      this.lastMixdownOutRms[0] = 0;
+      this.lastMixdownOutRms[1] = 0;
+      this.lastPhonesOutRms[0] = 0;
+      this.lastPhonesOutRms[1] = 0;
+      this.lastBlockIdleFastPath = true;
+      return this.blockOutputScratch;
+    }
 
     let mixSqL = 0;
     let mixSqR = 0;
@@ -1462,6 +1549,22 @@ export class CutecMr402System {
     this.lastMixdownOutRms[1] = Math.sqrt(mixSqR * invN) * inv0Vu;
     this.lastPhonesOutRms[0] = Math.sqrt(phSqL * invN) * inv0Vu;
     this.lastPhonesOutRms[1] = Math.sqrt(phSqR * invN) * inv0Vu;
+    this.lastBlockIdleFastPath = false;
+    if (
+      idleEligible &&
+      mixSqL === 0 &&
+      mixSqR === 0 &&
+      phSqL === 0 &&
+      phSqR === 0 &&
+      l0Sq === 0 &&
+      l1Sq === 0 &&
+      l2Sq === 0 &&
+      l3Sq === 0
+    ) {
+      this.silentDecayFrames += count;
+    } else {
+      this.silentDecayFrames = 0;
+    }
 
     return this.blockOutputScratch;
   }

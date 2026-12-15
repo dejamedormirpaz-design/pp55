@@ -29,6 +29,10 @@ export class MasterSection {
     return this.masterFader;
   }
 
+  public isSettled(): boolean {
+    return this.smoothedMasterFader === this.masterFader;
+  }
+
   public processSample(busL: number, busR: number): { masterL: number; masterR: number; masterGain: number } {
     if (this.smoothedMasterFader !== this.masterFader) {
       const diff = this.masterFader - this.smoothedMasterFader;

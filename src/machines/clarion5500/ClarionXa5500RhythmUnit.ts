@@ -201,6 +201,18 @@ export class ClarionXa5500RhythmUnit {
     return this.running && this.downbeatHoldSamples > 0;
   }
 
+  public isSettled(): boolean {
+    return (
+      !this.running &&
+      this.kickEnv < 1e-4 &&
+      this.snareEnv < 1e-4 &&
+      this.snareNoiseEnv < 1e-4 &&
+      this.hihatEnv < 1e-4 &&
+      this.cymbalEnv < 1e-4 &&
+      this.percEnv < 1e-4
+    );
+  }
+
   private triggerStep(stepIdx: number): void {
     const pat = XA5500_FIXED_RHYTHM_PRESETS[this.preset];
     if (stepIdx === 0) {

@@ -26,6 +26,16 @@ import {
 import { ClarionXa5500StereoDeck } from './ClarionXa5500StereoDeck';
 import { ClarionXd5500RecorderUnit } from './ClarionXd5500RecorderUnit';
 
+function isAudioBufferSilent(buf: Float32Array | null | undefined, count: number): boolean {
+  if (!buf || count <= 0) return true;
+  const len = Math.min(count, buf.length);
+  for (let i = 0; i < len; i++) {
+    const v = buf[i];
+    if (!(v <= 1e-12 && v >= -1e-12)) return false;
+  }
+  return true;
+}
+
 export type ClarionStereoDeckCommand =
   | 'play'
   | 'record'
@@ -141,6 +151,8 @@ export class Clarion5500System {
   private readonly xdTrackOutViews: [Float32Array, Float32Array, Float32Array, Float32Array];
   private readonly outputScratch: Clarion5500SystemBlockOutput;
   private automationEvaluator: AutomationCurveEvaluator | null = null;
+  private silentDecayFrames = 0;
+  private lastBlockIdleFastPath = false;
 
   constructor(options?: {
     sampleRate?: number;
@@ -207,6 +219,12 @@ export class Clarion5500System {
     this.prevXdMixOutR = 0;
     this.prevDeckOutL = 0;
     this.prevDeckOutR = 0;
+    this.silentDecayFrames = 0;
+    this.lastBlockIdleFastPath = false;
+  }
+
+  public wasIdleFastPath(): boolean {
+    return this.lastBlockIdleFastPath;
   }
 
   public isSpeakerMonitorEnabled(): boolean {
@@ -223,18 +241,22 @@ export class Clarion5500System {
 
   public setHeadCoupler(coupler: PhysicalTapeHeadCoupler | null): void {
     this.xd5500.setHeadCoupler(coupler);
+    this.silentDecayFrames = 0;
   }
 
   public setPrimaryWriteProtected(protectedFlag: boolean): void {
     this.xd5500.setPrimaryWriteProtected(protectedFlag);
+    this.silentDecayFrames = 0;
   }
 
   public setSecondaryWriteProtected(protectedFlag: boolean): void {
     this.stereoDeck.setSecondaryWriteProtected(protectedFlag);
+    this.silentDecayFrames = 0;
   }
 
   public setAutomationEvaluator(evaluator: AutomationCurveEvaluator | null): void {
     this.automationEvaluator = evaluator;
+    this.silentDecayFrames = 0;
   }
 
   public setCassetteProfile(
@@ -251,6 +273,7 @@ export class Clarion5500System {
       defects,
       calibrationTrimDb
     );
+    this.silentDecayFrames = 0;
   }
 
   public setSecondaryCassetteProfile(
@@ -265,14 +288,17 @@ export class Clarion5500System {
       writeProtected,
       calibrationTrimDb
     );
+    this.silentDecayFrames = 0;
   }
 
   public setTapeAgingRetentionFactor(factor: number): void {
     this.xd5500.setTapeAgingRetentionFactor(factor);
     this.stereoDeck.setTapeAgingRetentionFactor(factor);
+    this.silentDecayFrames = 0;
   }
 
   public dispatchStereoDeckCommand(command: ClarionStereoDeckCommand, value?: number): void {
+    this.silentDecayFrames = 0;
     switch (command) {
       case 'play':
         this.stereoDeck.transport.pressPlay();
@@ -332,6 +358,7 @@ export class Clarion5500System {
     if (this.lastAppliedStereoDeckTransportSeq < 0) {
       this.lastAppliedStereoDeckTransportSeq = 0;
     }
+    this.silentDecayFrames = 0;
   }
 
   private ensureBlockOutputViews(frameCount: number): Clarion5500SystemBlockOutput {
@@ -394,6 +421,62 @@ export class Clarion5500System {
     const extScratch = this.xaInputScratch.extLineIn as [number, number, number, number];
     const xdTracksScratch = this.xaInputScratch.xdTrackOuts as [number, number, number, number];
     const hooks = input.creativeHooks;
+
+    if (frameCount <= 0) {
+      this.lastBlockIdleFastPath = false;
+      return out;
+    }
+
+    const hasExtSignal =
+      !isAudioBufferSilent(input.extLineIn[0], frameCount) ||
+      !isAudioBufferSilent(input.extLineIn[1], frameCount) ||
+      !isAudioBufferSilent(input.extLineIn[2], frameCount) ||
+      !isAudioBufferSilent(input.extLineIn[3], frameCount);
+    const prevLoopSilent =
+      Math.abs(this.prevXdTrackOuts[0]) <= 1e-12 &&
+      Math.abs(this.prevXdTrackOuts[1]) <= 1e-12 &&
+      Math.abs(this.prevXdTrackOuts[2]) <= 1e-12 &&
+      Math.abs(this.prevXdTrackOuts[3]) <= 1e-12 &&
+      Math.abs(this.prevXdSendBus) <= 1e-12 &&
+      Math.abs(this.prevXdMixOutL) <= 1e-12 &&
+      Math.abs(this.prevXdMixOutR) <= 1e-12 &&
+      Math.abs(this.prevDeckOutL) <= 1e-12 &&
+      Math.abs(this.prevDeckOutR) <= 1e-12;
+    const idleEligible =
+      !hasExtSignal &&
+      prevLoopSilent &&
+      !this.automationEvaluator?.hasActiveLanes() &&
+      !(hooks?.hasPendingActivity?.()) &&
+      this.xd5500.isSettled() &&
+      this.xa5500.isSettled() &&
+      this.stereoDeck.isSettled();
+
+    if (idleEligible && this.silentDecayFrames >= 512) {
+      stereoOutL.fill(0);
+      stereoOutR.fill(0);
+      preMasterOutL.fill(0);
+      preMasterOutR.fill(0);
+      phonesOutL.fill(0);
+      phonesOutR.fill(0);
+      speakerOutL.fill(0);
+      speakerOutR.fill(0);
+      for (let c = 0; c < 4; c++) {
+        channelInputTap[c].fill(0);
+        channelInputOverload[c].fill(0);
+        xdTrackOut[c].fill(0);
+      }
+      this.prevXdTrackOuts.fill(0);
+      this.prevXdSendBus = 0;
+      this.prevXdMixOutL = 0;
+      this.prevXdMixOutR = 0;
+      this.prevDeckOutL = 0;
+      this.prevDeckOutR = 0;
+      this.xd5500.advanceIdleFlashPhase(frameCount);
+      this.lastBlockIdleFastPath = true;
+      return out;
+    }
+
+    let anyNonSilentOut = false;
 
     for (let n = 0; n < frameCount; n++) {
       for (let c = 0; c < 4; c++) {
@@ -529,6 +612,28 @@ export class Clarion5500System {
       phonesOutR[n] = xaOut.phonesR + xdOut.phonesR;
       speakerOutL[n] = xaOut.speakerOutL;
       speakerOutR[n] = xaOut.speakerOutR;
+      if (
+        !anyNonSilentOut &&
+        (Math.abs(xaOut.masterOutL) > 1e-12 ||
+          Math.abs(xaOut.masterOutR) > 1e-12 ||
+          Math.abs(phonesOutL[n]) > 1e-12 ||
+          Math.abs(phonesOutR[n]) > 1e-12 ||
+          Math.abs(xaOut.speakerOutL) > 1e-12 ||
+          Math.abs(xaOut.speakerOutR) > 1e-12 ||
+          Math.abs(this.prevXdTrackOuts[0]) > 1e-12 ||
+          Math.abs(this.prevXdTrackOuts[1]) > 1e-12 ||
+          Math.abs(this.prevXdTrackOuts[2]) > 1e-12 ||
+          Math.abs(this.prevXdTrackOuts[3]) > 1e-12)
+      ) {
+        anyNonSilentOut = true;
+      }
+    }
+
+    this.lastBlockIdleFastPath = false;
+    if (idleEligible && !anyNonSilentOut) {
+      this.silentDecayFrames += frameCount;
+    } else {
+      this.silentDecayFrames = 0;
     }
 
     return out;

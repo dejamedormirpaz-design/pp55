@@ -192,6 +192,10 @@ export class ChannelMeterAccumulator {
 
     this.instSq += (sq - this.instSq) * this.instAlpha;
     this.vuSq += (sq - this.vuSq) * this.vuAlpha;
+    if (sq === 0) {
+      if (this.instSq < 1e-15) this.instSq = 0;
+      if (this.vuSq < 1e-15) this.vuSq = 0;
+    }
 
     if (absX >= this.peakHold) {
       this.peakHold = absX;
@@ -210,6 +214,15 @@ export class ChannelMeterAccumulator {
     } else if (this.clipHoldSamples > 0) {
       this.clipHoldSamples--;
     }
+  }
+
+  public isSettled(): boolean {
+    return (
+      this.instSq === 0 &&
+      this.vuSq === 0 &&
+      this.peakHold === 0 &&
+      this.clipHoldSamples === 0
+    );
   }
 
   public getVuLevel(): number {

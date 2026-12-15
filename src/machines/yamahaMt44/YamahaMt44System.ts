@@ -34,6 +34,18 @@ export interface YamahaMt44CreativeDspHooks extends Mm30CreativeDspHooks {
   isTrackFedByRecordBus?: (trackNumber: number) => boolean;
   /** Lee la contribución acumulada para la pista de grabación (1..4) en la muestra actual. */
   getTrackRecordBusContribution?: (trackNumber: number) => number;
+  /** Indica si UniversalRoutingEngine tiene colas/PDC activas pendientes de decaimiento. */
+  hasPendingActivity?: () => boolean;
+}
+
+function isAudioBufferSilent(buf: Float32Array | null | undefined, count: number): boolean {
+  if (!buf || count <= 0) return true;
+  const len = Math.min(count, buf.length);
+  for (let i = 0; i < len; i++) {
+    const v = buf[i];
+    if (!(v <= 1e-12 && v >= -1e-12)) return false;
+  }
+  return true;
 }
 
 export interface YamahaMt44SystemBlockInput {
@@ -161,6 +173,8 @@ export class YamahaMt44System {
   private readonly trackRecordingNowScratch = new Uint8Array(4);
   private readonly dspOutScratch: YamahaMt44SystemDspOutput;
   private automationEvaluator: AutomationCurveEvaluator | null = null;
+  private silentDecayFrames = 0;
+  private lastBlockIdleFastPath = false;
 
   constructor(options?: {
     sampleRate?: number;
@@ -221,14 +235,17 @@ export class YamahaMt44System {
 
   public setHeadCoupler(coupler: PhysicalTapeHeadCoupler | null): void {
     this.mt44.setHeadCoupler(coupler);
+    this.silentDecayFrames = 0;
   }
 
   public setPrimaryWriteProtected(protectedFlag: boolean): void {
     this.mt44.setPrimaryWriteProtected(protectedFlag);
+    this.silentDecayFrames = 0;
   }
 
   public setAutomationEvaluator(evaluator: AutomationCurveEvaluator | null): void {
     this.automationEvaluator = evaluator;
+    this.silentDecayFrames = 0;
   }
 
   public setCassetteProfile(
@@ -245,11 +262,18 @@ export class YamahaMt44System {
       defects,
       calibrationTrimDb
     );
+    this.silentDecayFrames = 0;
   }
 
   public reset(): void {
     this.mm30.reset();
     this.prevMt44LineOut.fill(0);
+    this.silentDecayFrames = 0;
+    this.lastBlockIdleFastPath = false;
+  }
+
+  public wasIdleFastPath(): boolean {
+    return this.lastBlockIdleFastPath;
   }
 
   /**
@@ -308,6 +332,93 @@ export class YamahaMt44System {
     const printChInserts = hooks?.shouldPrintChannelInsertsToRecord
       ? hooks.shouldPrintChannelInsertsToRecord()
       : true;
+
+    const hasExtSignal =
+      !isAudioBufferSilent(micIn0, frameCount) ||
+      !isAudioBufferSilent(micIn1, frameCount) ||
+      !isAudioBufferSilent(micIn2, frameCount) ||
+      !isAudioBufferSilent(micIn3, frameCount) ||
+      !isAudioBufferSilent(auxInLBuf, frameCount) ||
+      !isAudioBufferSilent(auxInRBuf, frameCount);
+    const prevLoopSilent =
+      Math.abs(this.prevMt44LineOut[0]) <= 1e-12 &&
+      Math.abs(this.prevMt44LineOut[1]) <= 1e-12 &&
+      Math.abs(this.prevMt44LineOut[2]) <= 1e-12 &&
+      Math.abs(this.prevMt44LineOut[3]) <= 1e-12;
+    const idleEligible =
+      frameCount > 0 &&
+      !hasExtSignal &&
+      prevLoopSilent &&
+      !this.automationEvaluator?.hasActiveLanes() &&
+      !(hooks?.hasPendingActivity?.()) &&
+      this.mt44.isSettled() &&
+      this.mm30.isSettled();
+
+    if (idleEligible && this.silentDecayFrames >= 512) {
+      stereoOutL.fill(0, 0, frameCount);
+      stereoOutR.fill(0, 0, frameCount);
+      preMasterOutL.fill(0, 0, frameCount);
+      preMasterOutR.fill(0, 0, frameCount);
+      lineOutL.fill(0, 0, frameCount);
+      lineOutR.fill(0, 0, frameCount);
+      mm30PhonesL.fill(0, 0, frameCount);
+      mm30PhonesR.fill(0, 0, frameCount);
+      mt44PhonesL.fill(0, 0, frameCount);
+      mt44PhonesR.fill(0, 0, frameCount);
+      tap0.fill(0, 0, frameCount);
+      tap1.fill(0, 0, frameCount);
+      tap2.fill(0, 0, frameCount);
+      tap3.fill(0, 0, frameCount);
+      ov0.fill(0, 0, frameCount);
+      ov1.fill(0, 0, frameCount);
+      ov2.fill(0, 0, frameCount);
+      ov3.fill(0, 0, frameCount);
+      mtOut0.fill(0, 0, frameCount);
+      mtOut1.fill(0, 0, frameCount);
+      mtOut2.fill(0, 0, frameCount);
+      mtOut3.fill(0, 0, frameCount);
+      this.prevMt44LineOut.fill(0);
+
+      for (let t = 0; t < 4; t++) {
+        const idx = t as Mt44TrackIndex;
+        const activeInFmt = this.mt44.isTrackActiveInCurrentFormat(idx);
+        const isModeRec = this.mt44.isTrackModeRecFast(idx);
+        this.trackArmedActiveScratch[t] = activeInFmt && isModeRec ? 1 : 0;
+        this.trackRecordingNowScratch[t] = this.mt44.isTrackRecordingNowFast(idx) ? 1 : 0;
+      }
+
+      const out = this.dspOutScratch;
+      if (frameCount !== this.lastOutputFrameCount) {
+        this.lastOutputFrameCount = frameCount;
+        this.channelInputTapViews[0] = tap0.subarray(0, frameCount);
+        this.channelInputTapViews[1] = tap1.subarray(0, frameCount);
+        this.channelInputTapViews[2] = tap2.subarray(0, frameCount);
+        this.channelInputTapViews[3] = tap3.subarray(0, frameCount);
+        this.channelInputOverloadViews[0] = ov0.subarray(0, frameCount);
+        this.channelInputOverloadViews[1] = ov1.subarray(0, frameCount);
+        this.channelInputOverloadViews[2] = ov2.subarray(0, frameCount);
+        this.channelInputOverloadViews[3] = ov3.subarray(0, frameCount);
+        this.mt44LineOutViews[0] = mtOut0.subarray(0, frameCount);
+        this.mt44LineOutViews[1] = mtOut1.subarray(0, frameCount);
+        this.mt44LineOutViews[2] = mtOut2.subarray(0, frameCount);
+        this.mt44LineOutViews[3] = mtOut3.subarray(0, frameCount);
+
+        out.stereoOutL = stereoOutL.subarray(0, frameCount);
+        out.stereoOutR = stereoOutR.subarray(0, frameCount);
+        out.preMasterOutL = preMasterOutL.subarray(0, frameCount);
+        out.preMasterOutR = preMasterOutR.subarray(0, frameCount);
+        out.lineOutL = lineOutL.subarray(0, frameCount);
+        out.lineOutR = lineOutR.subarray(0, frameCount);
+        out.mm30PhonesL = mm30PhonesL.subarray(0, frameCount);
+        out.mm30PhonesR = mm30PhonesR.subarray(0, frameCount);
+        out.mt44PhonesL = mt44PhonesL.subarray(0, frameCount);
+        out.mt44PhonesR = mt44PhonesR.subarray(0, frameCount);
+      }
+      this.lastBlockIdleFastPath = true;
+      return out;
+    }
+
+    let anyNonSilentOut = false;
 
     for (let n = 0; n < frameCount; n++) {
       hooks?.beginSampleFrame?.();
@@ -452,6 +563,30 @@ export class YamahaMt44System {
       mm30PhonesR[n] = mmOut.phonesR;
       mt44PhonesL[n] = mtOutFrame.phonesL;
       mt44PhonesR[n] = mtOutFrame.phonesR;
+      if (
+        !anyNonSilentOut &&
+        (Math.abs(mmOut.stereoOutL) > 1e-12 ||
+          Math.abs(mmOut.stereoOutR) > 1e-12 ||
+          Math.abs(mmOut.lineOutL) > 1e-12 ||
+          Math.abs(mmOut.lineOutR) > 1e-12 ||
+          Math.abs(mmOut.phonesL) > 1e-12 ||
+          Math.abs(mmOut.phonesR) > 1e-12 ||
+          Math.abs(mtOutFrame.phonesL) > 1e-12 ||
+          Math.abs(mtOutFrame.phonesR) > 1e-12 ||
+          Math.abs(mtOutFrame.line0) > 1e-12 ||
+          Math.abs(mtOutFrame.line1) > 1e-12 ||
+          Math.abs(mtOutFrame.line2) > 1e-12 ||
+          Math.abs(mtOutFrame.line3) > 1e-12)
+      ) {
+        anyNonSilentOut = true;
+      }
+    }
+
+    this.lastBlockIdleFastPath = false;
+    if (idleEligible && !anyNonSilentOut) {
+      this.silentDecayFrames += frameCount;
+    } else {
+      this.silentDecayFrames = 0;
     }
 
     for (let t = 0; t < 4; t++) {
@@ -525,6 +660,7 @@ export class YamahaMt44System {
     this.pb44.restoreSessionState(
       (ext.pb44 as unknown as Pb44SessionState | undefined) ?? createDefaultPb44SessionState()
     );
+    this.silentDecayFrames = 0;
   }
 
   public applyLiveSessionExtension(ext: YamahaMt44SystemSessionExtension): void {
@@ -535,5 +671,6 @@ export class YamahaMt44System {
     this.pb44.restoreSessionState(
       (ext.pb44 as unknown as Pb44SessionState | undefined) ?? createDefaultPb44SessionState()
     );
+    this.silentDecayFrames = 0;
   }
 }

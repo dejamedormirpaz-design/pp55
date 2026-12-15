@@ -444,6 +444,21 @@ export class MixerChannel {
     return this.state;
   }
 
+  public isSettled(): boolean {
+    if (this.state.inputSelect === 'off') {
+      return true;
+    }
+    return (
+      this.smoothedFader === this.state.fader &&
+      this.smoothedPan === this.state.pan &&
+      this.smoothedAuxGain === this.state.auxGain &&
+      this.smoothedAuxPan === this.state.auxPan &&
+      this.smoothedAux2Gain === (this.state.aux2Gain ?? 0) &&
+      this.smoothedAux2Pan === (this.state.aux2Pan ?? 0) &&
+      this.smoothedLineBGain === (this.state.lineBGain ?? 0)
+    );
+  }
+
   public reset(): void {
     this.preamp.reset();
     this.eq.reset();

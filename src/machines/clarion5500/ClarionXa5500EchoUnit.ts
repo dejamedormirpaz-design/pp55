@@ -120,6 +120,10 @@ export class ClarionXa5500EchoUnit {
     return this.mode;
   }
 
+  public isSettled(): boolean {
+    return this.idleBypassed && this.mode === 'off';
+  }
+
   public processSample(inputMono: number): number {
     if (this.idleBypassed && this.mode === 'off') {
       return 0;

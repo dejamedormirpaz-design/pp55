@@ -488,6 +488,21 @@ export class ClarionXa5500StereoDeck {
     return this.deckEqMicroseconds;
   }
 
+  public isSettled(): boolean {
+    if (this.apcSearching) {
+      return false;
+    }
+    this.transport.fillSnapshot(this.trSnapScratch);
+    if (
+      this.trSnapScratch.state !== 'STOP' ||
+      this.trSnapScratch.headEngagement > 1e-4 ||
+      Math.abs(this.trSnapScratch.linearVelocityMetersPerSec) > 1e-7
+    ) {
+      return false;
+    }
+    return this.meterL.isSettled() && this.meterR.isSettled();
+  }
+
   public processSample(inL: number, inR: number, advanceTransport = true): Xa5500StereoDeckStepOutput {
     if (advanceTransport) {
       this.transport.step(1 / this.sampleRate);

@@ -79,6 +79,16 @@ function gainFromLinearFader(level01: number): number {
   return Math.pow(c / 0.7, 1.65);
 }
 
+function isAudioBufferSilent(buf: Float32Array | null | undefined, count: number): boolean {
+  if (!buf || count <= 0) return true;
+  const len = Math.min(count, buf.length);
+  for (let i = 0; i < len; i++) {
+    const v = buf[i];
+    if (!(v <= 1e-12 && v >= -1e-12)) return false;
+  }
+  return true;
+}
+
 export interface FostexX15BlockInput {
   extInA: Float32Array | null;
   extInB: Float32Array | null;
@@ -256,17 +266,26 @@ export class FostexX15System {
   private headCoupler: PhysicalTapeHeadCoupler | null = null;
   private primaryWriteProtected = false;
   private automationEvaluator: AutomationCurveEvaluator | null = null;
+  private silentDecayFrames = 0;
+  private lastBlockIdleFastPath = false;
+
+  public wasIdleFastPath(): boolean {
+    return this.lastBlockIdleFastPath;
+  }
 
   public setHeadCoupler(coupler: PhysicalTapeHeadCoupler | null): void {
     this.headCoupler = coupler;
+    this.silentDecayFrames = 0;
   }
 
   public setPrimaryWriteProtected(protectedFlag: boolean): void {
     this.primaryWriteProtected = Boolean(protectedFlag);
+    this.silentDecayFrames = 0;
   }
 
   public setAutomationEvaluator(evaluator: AutomationCurveEvaluator | null): void {
     this.automationEvaluator = evaluator;
+    this.silentDecayFrames = 0;
   }
 
   public setAutomationChannelScalars(
@@ -459,6 +478,7 @@ export class FostexX15System {
         calibrationTrimDb
       );
     }
+    this.silentDecayFrames = 0;
   }
 
   public setTapeAgingRetentionFactor(factor: number): void {
@@ -467,10 +487,12 @@ export class FostexX15System {
     for (let t = 0; t < 4; t++) {
       this.tapeStages[t].setTapeAgingRetentionFactor(clamped);
     }
+    this.silentDecayFrames = 0;
   }
 
   public setPhonesLevel(level01: number): void {
     this.phonesLevel = Math.max(0, Math.min(1, Number.isFinite(level01) ? level01 : 0.7));
+    this.silentDecayFrames = 0;
   }
 
   public reset(): void {
@@ -494,6 +516,8 @@ export class FostexX15System {
     for (let t = 0; t < 4; t++) {
       this.outputTrackEqs[t].reset();
     }
+    this.silentDecayFrames = 0;
+    this.lastBlockIdleFastPath = false;
   }
 
   private createOutputEqInstance(eqConfig: EqualizerHardwareConfig): ChannelEqualizer {
@@ -545,12 +569,14 @@ export class FostexX15System {
         (this.channels[idx].preamp as PreampFostexX15).setInputMode(inputMode, immediate);
       }
     }
+    this.silentDecayFrames = 0;
   }
 
   public applySessionExtension(
     ext: FostexX15SystemSessionExtension,
     immediate = false
   ): void {
+    this.silentDecayFrames = 0;
     this.extensionState = {
       ...ext,
       channels: [{ ...ext.channels[0] }, { ...ext.channels[1] }],
@@ -761,6 +787,76 @@ export class FostexX15System {
     this.trackRecActive[3] = recTrackB === 4;
 
     const fbStatus = detectFostexX15PingPongFeedback(this.extensionState);
+
+    this.transport.fillSnapshot(this.trSnapScratch);
+    let monmixSettled = this.smoothedPhonesLevel === targetPhonesLevel;
+    if (monmixSettled) {
+      for (let t = 0; t < 4; t++) {
+        if (
+          this.smoothedMonmixGains[t] !== this.monmixGains[t] ||
+          this.smoothedMonmixPans[t] !== this.monmixPans[t] ||
+          Math.abs(this.prevMonmixFeed[t]) > 1e-12 ||
+          Math.abs(this.postDolbyTapeOut[t]) > 1e-12
+        ) {
+          monmixSettled = false;
+          break;
+        }
+      }
+    }
+    const idleEligible =
+      count > 0 &&
+      this.trSnapScratch.state === 'STOP' &&
+      this.trSnapScratch.headEngagement <= 1e-4 &&
+      Math.abs(this.trSnapScratch.linearVelocityMetersPerSec) <= 1e-7 &&
+      isAudioBufferSilent(input.extInA, count) &&
+      isAudioBufferSilent(input.extInB, count) &&
+      !this.automationEvaluator?.hasActiveLanes() &&
+      !routing?.hasPendingActivity() &&
+      monmixSettled &&
+      this.channels[0].isSettled() &&
+      this.channels[1].isSettled() &&
+      this.channelLedMeters[0].isSettled() &&
+      this.channelLedMeters[1].isSettled();
+
+    if (idleEligible && this.silentDecayFrames >= 512) {
+      this.outLineOutL.fill(0, 0, count);
+      this.outLineOutR.fill(0, 0, count);
+      this.outPreMasterL.fill(0, 0, count);
+      this.outPreMasterR.fill(0, 0, count);
+      this.outPhonesL.fill(0, 0, count);
+      this.outPhonesR.fill(0, 0, count);
+      this.outChannelMeters[0].fill(0, 0, count);
+      this.outChannelMeters[1].fill(0, 0, count);
+      this.outChannelClip[0].fill(0, 0, count);
+      this.outChannelClip[1].fill(0, 0, count);
+      for (let t = 0; t < 4; t++) {
+        this.outTapeOut[t].fill(0, 0, count);
+        this.outTrackMeters[t].fill(0, 0, count);
+        this.outRecordMeters[t].fill(0, 0, count);
+        this.lastWrittenIdx[t] = -1;
+        this.lastErasedIdx[t] = -1;
+        this.lastBaseFlux[t] = 0;
+        this.prevMonmixFeed[t] = 0;
+        this.postDolbyTapeOut[t] = 0;
+      }
+      this.lastBlockIdleFastPath = true;
+      return {
+        lineOutL: this.outLineOutL,
+        lineOutR: this.outLineOutR,
+        preMasterOutL: this.outPreMasterL,
+        preMasterOutR: this.outPreMasterR,
+        phonesL: this.outPhonesL,
+        phonesR: this.outPhonesR,
+        tapeOut: this.outTapeOut,
+        channelMeters: this.outChannelMeters,
+        channelClip: this.outChannelClip,
+        trackMeters: this.outTrackMeters,
+        recordMeters: this.outRecordMeters,
+        activeRecTracks: this.trackRecActive,
+      };
+    }
+
+    let anyNonSilentOut = false;
 
     for (let n = 0; n < count; n++) {
       routing?.beginSampleFrame();
@@ -1180,6 +1276,30 @@ export class FostexX15System {
       this.outLineOutR[n] = lineR;
       this.outPhonesL[n] = lineL * runtimePhonesGain;
       this.outPhonesR[n] = lineR * runtimePhonesGain;
+      if (
+        !anyNonSilentOut &&
+        (Math.abs(lineL) > 1e-12 ||
+          Math.abs(lineR) > 1e-12 ||
+          Math.abs(preMasterL) > 1e-12 ||
+          Math.abs(preMasterR) > 1e-12 ||
+          Math.abs(this.prevMonmixFeed[0]) > 1e-12 ||
+          Math.abs(this.prevMonmixFeed[1]) > 1e-12 ||
+          Math.abs(this.prevMonmixFeed[2]) > 1e-12 ||
+          Math.abs(this.prevMonmixFeed[3]) > 1e-12 ||
+          Math.abs(this.postDolbyTapeOut[0]) > 1e-12 ||
+          Math.abs(this.postDolbyTapeOut[1]) > 1e-12 ||
+          Math.abs(this.postDolbyTapeOut[2]) > 1e-12 ||
+          Math.abs(this.postDolbyTapeOut[3]) > 1e-12)
+      ) {
+        anyNonSilentOut = true;
+      }
+    }
+
+    this.lastBlockIdleFastPath = false;
+    if (idleEligible && !anyNonSilentOut) {
+      this.silentDecayFrames += count;
+    } else {
+      this.silentDecayFrames = 0;
     }
 
     return {

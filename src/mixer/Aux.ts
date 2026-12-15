@@ -39,6 +39,10 @@ export class AuxSystem {
     return this.loopbackEnabled;
   }
 
+  public isSettled(): boolean {
+    return this.smoothedReturnGain === this.auxReturnGain;
+  }
+
   public processSample(
     auxSendSumL: number,
     auxSendSumR: number,

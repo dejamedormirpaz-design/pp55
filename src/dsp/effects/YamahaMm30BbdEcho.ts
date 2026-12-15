@@ -119,6 +119,10 @@ export class YamahaMm30BbdEcho {
     return this.enabled;
   }
 
+  public isSettled(): boolean {
+    return !this.enabled && this.smoothedClockHz === this.targetClockHz;
+  }
+
   /**
    * Ajusta ECHO TIME (0..1 -> ~18 ms a ~102 ms) mediante la frecuencia de reloj del MN3101:
    * T_delay = 2048 / (2 * f_clk) = 1024 / f_clk  =>  f_clk = 1024 / T_delay_sec

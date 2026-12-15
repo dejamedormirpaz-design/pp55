@@ -36,6 +36,7 @@ import type {
 
 export interface ClarionCreativeDspHooks {
   beginSampleFrame?: () => void;
+  hasPendingActivity?: () => boolean;
   applyDynamicAutomation?: (evaluator: import('../../session/CaseAutomation').AutomationCurveEvaluator) => void;
   processChannelPostPreamp?: (chIdx: number, sample: number) => number;
   processChannelPostEq?: (chIdx: number, sample: number) => number;
@@ -518,6 +519,41 @@ export class ClarionXa5500MixerUnit {
         );
       }
     }
+  }
+
+  public isSettled(): boolean {
+    if (!this.powerOn) {
+      return true;
+    }
+    if (
+      this.smoothedMasterLevel !== this.masterLevel ||
+      this.smoothedPhonesLevel !== this.phonesLevel ||
+      !this.echoUnit.isSettled() ||
+      !this.rhythmUnit.isSettled()
+    ) {
+      return false;
+    }
+    let anySolo = false;
+    for (let i = 0; i < 4; i++) {
+      if (this.channelStates[i].solo) {
+        anySolo = true;
+        break;
+      }
+    }
+    for (let i = 0; i < 4; i++) {
+      const st = this.channelStates[i];
+      const isMuted = st.mute || (anySolo && !st.solo);
+      const targetMuteGain = isMuted ? 0 : 1;
+      if (
+        this.smoothedFaders[i] !== st.fader ||
+        this.smoothedPans[i] !== st.pan ||
+        this.smoothedMonitorLevels[i] !== st.monitorLevel ||
+        this.smoothedMuteGains[i] !== targetMuteGain
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   public processSample(

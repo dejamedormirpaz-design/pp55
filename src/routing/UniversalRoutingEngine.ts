@@ -36,6 +36,7 @@ class StereoDelayCompensator {
   private readonly bufR: Float32Array;
   private writeIdx = 0;
   private delaySamples = 0;
+  private pendingSamplesRemaining = 0;
 
   constructor(maxSamples = MAX_PDC_DELAY_SAMPLES) {
     this.bufL = new Float32Array(maxSamples);
@@ -45,6 +46,9 @@ class StereoDelayCompensator {
   public setDelaySamples(samples: number): void {
     const clamped = Math.max(0, Math.min(this.bufL.length - 1, Math.round(samples)));
     this.delaySamples = clamped;
+    if (clamped === 0) {
+      this.pendingSamplesRemaining = 0;
+    }
   }
 
   public getDelaySamples(): number {
@@ -55,6 +59,11 @@ class StereoDelayCompensator {
     this.bufL.fill(0);
     this.bufR.fill(0);
     this.writeIdx = 0;
+    this.pendingSamplesRemaining = 0;
+  }
+
+  public isSettled(): boolean {
+    return this.delaySamples === 0 || this.pendingSamplesRemaining === 0;
   }
 
   public process(inL: number, inR: number, out: StereoSamplePair): void {
@@ -62,6 +71,11 @@ class StereoDelayCompensator {
       out.left = inL;
       out.right = inR;
       return;
+    }
+    if (inL !== 0 || inR !== 0) {
+      this.pendingSamplesRemaining = this.delaySamples;
+    } else if (this.pendingSamplesRemaining > 0) {
+      this.pendingSamplesRemaining--;
     }
     const len = this.bufL.length;
     this.bufL[this.writeIdx] = inL;
@@ -3624,6 +3638,8 @@ export class UniversalRoutingEngine {
     const absInR = Math.abs(inR);
     this.masterInRmsL += (absInL - this.masterInRmsL) * (absInL > this.masterInRmsL ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
     this.masterInRmsR += (absInR - this.masterInRmsR) * (absInR > this.masterInRmsR ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
+    if (absInL === 0 && this.masterInRmsL < 1e-14) this.masterInRmsL = 0;
+    if (absInR === 0 && this.masterInRmsR < 1e-14) this.masterInRmsR = 0;
 
     const chain = this.outputConfig.printMasterInsertsToMixdown
       ? this.flatMasterChain
@@ -3673,6 +3689,8 @@ export class UniversalRoutingEngine {
       (absOutL - this.masterOutRmsL) * (absOutL > this.masterOutRmsL ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
     this.masterOutRmsR +=
       (absOutR - this.masterOutRmsR) * (absOutR > this.masterOutRmsR ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
+    if (absOutL === 0 && this.masterOutRmsL < 1e-14) this.masterOutRmsL = 0;
+    if (absOutR === 0 && this.masterOutRmsR < 1e-14) this.masterOutRmsR = 0;
   }
 
   public processMasterChainBlock(
@@ -3686,11 +3704,24 @@ export class UniversalRoutingEngine {
 
     let inRmsL = this.masterInRmsL;
     let inRmsR = this.masterInRmsR;
+    let allInSilent = true;
     for (let i = offset; i < end; i++) {
-      const aL = Math.abs(bufL[i]);
-      const aR = Math.abs(bufR[i]);
+      const sL = bufL[i];
+      const sR = bufR[i];
+      if (
+        allInSilent &&
+        (sL < -IDLE_SILENCE_EPS || sL > IDLE_SILENCE_EPS || sR < -IDLE_SILENCE_EPS || sR > IDLE_SILENCE_EPS)
+      ) {
+        allInSilent = false;
+      }
+      const aL = sL < 0 ? -sL : sL;
+      const aR = sR < 0 ? -sR : sR;
       inRmsL += (aL - inRmsL) * (aL > inRmsL ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
       inRmsR += (aR - inRmsR) * (aR > inRmsR ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
+    }
+    if (allInSilent) {
+      if (inRmsL < 1e-14) inRmsL = 0;
+      if (inRmsR < 1e-14) inRmsR = 0;
     }
     this.masterInRmsL = inRmsL;
     this.masterInRmsR = inRmsR;
@@ -3699,21 +3730,150 @@ export class UniversalRoutingEngine {
       ? this.flatMasterChain
       : null;
     if (chain && chain.length > 0) {
-      this.globalWakeState[GLOBAL_IDX_MASTER] = 1;
-      this.globalSilentCount[GLOBAL_IDX_MASTER] = 0;
-      this.runChainStereoBlock(chain, bufL, bufR, count, offset);
+      const gIdx = GLOBAL_IDX_MASTER;
+      const allowIdle = this.globalAllowIdleGate[gIdx];
+      if (!allInSilent) {
+        this.globalWakeState[gIdx] = 1;
+        this.globalSilentCount[gIdx] = 0;
+        this.runChainStereoBlock(chain, bufL, bufR, count, offset);
+      } else if (!(allowIdle && this.globalWakeState[gIdx] === 0)) {
+        this.runChainStereoBlock(chain, bufL, bufR, count, offset);
+        if (allowIdle) {
+          let allOutSilent = true;
+          for (let i = offset; i < end; i++) {
+            const oL = bufL[i];
+            const oR = bufR[i];
+            if (oL < -IDLE_SILENCE_EPS || oL > IDLE_SILENCE_EPS || oR < -IDLE_SILENCE_EPS || oR > IDLE_SILENCE_EPS) {
+              allOutSilent = false;
+              break;
+            }
+          }
+          if (allOutSilent) {
+            const sc = this.globalSilentCount[gIdx] + count;
+            this.globalSilentCount[gIdx] = sc;
+            if (sc >= this.globalIdleGrace[gIdx]) {
+              this.globalWakeState[gIdx] = 0;
+            }
+          } else {
+            this.globalSilentCount[gIdx] = 0;
+          }
+        }
+      }
     }
 
     let outRmsL = this.masterOutRmsL;
     let outRmsR = this.masterOutRmsR;
+    let allOutZero = true;
     for (let i = offset; i < end; i++) {
-      const aL = Math.abs(bufL[i]);
-      const aR = Math.abs(bufR[i]);
+      const sL = bufL[i];
+      const sR = bufR[i];
+      const aL = sL < 0 ? -sL : sL;
+      const aR = sR < 0 ? -sR : sR;
+      if (aL > 0 || aR > 0) allOutZero = false;
       outRmsL += (aL - outRmsL) * (aL > outRmsL ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
       outRmsR += (aR - outRmsR) * (aR > outRmsR ? this.rmsAttackCoeff : this.rmsReleaseCoeff);
     }
+    if (allOutZero) {
+      if (outRmsL < 1e-14) outRmsL = 0;
+      if (outRmsR < 1e-14) outRmsR = 0;
+    }
     this.masterOutRmsL = outRmsL;
     this.masterOutRmsR = outRmsR;
+  }
+
+  public hasPendingActivity(): boolean {
+    if (
+      this.masterInRmsL > 0 ||
+      this.masterInRmsR > 0 ||
+      this.masterOutRmsL > 0 ||
+      this.masterOutRmsR > 0 ||
+      this.masterExtraL !== 0 ||
+      this.masterExtraR !== 0 ||
+      this.masterRetAccumL !== 0 ||
+      this.masterRetAccumR !== 0 ||
+      !this.mainBusCompensator.isSettled()
+    ) {
+      return true;
+    }
+
+    const busCount = this.config.buses.length;
+    for (let i = 0; i < busCount; i++) {
+      if (this.busGainSmoothArr[i] !== this.busTargetGains[i]) return true;
+      const comp = this.busComps[i];
+      if (comp && !comp.isSettled()) return true;
+      if (this.busActiveChains[i] && (!this.busAllowIdleGate[i] || this.busWakeState[i] !== 0)) {
+        return true;
+      }
+    }
+
+    const retCount = this.config.returns.length;
+    for (let i = 0; i < retCount; i++) {
+      if (this.returnGainSmoothArr[i] !== this.returnTargetGains[i]) return true;
+      const comp = this.returnComps[i];
+      if (comp && !comp.isSettled()) return true;
+      if (this.returnActiveChains[i] && (!this.returnAllowIdleGate[i] || this.returnWakeState[i] !== 0)) {
+        return true;
+      }
+    }
+
+    for (const cc of this.compiledConnById.values()) {
+      if (this.connGainSmoothArr[cc.smoothIdx] !== cc.targetGain) {
+        return true;
+      }
+    }
+
+    if (this.hasAnyChInsert) {
+      for (let i = 0; i < MAX_ROUTING_CHANNELS * 7; i++) {
+        if (this.flatChChains[i] && (!this.chAllowIdleGate[i] || this.chWakeState[i] !== 0)) {
+          return true;
+        }
+      }
+      for (let c = 0; c < MAX_ROUTING_CHANNELS; c++) {
+        if (
+          this.flatChPostEqSlot1[c] &&
+          (!this.chPostEqSlot1AllowIdle[c] || this.chPostEqSlot1WakeState[c] !== 0)
+        ) {
+          return true;
+        }
+        if (
+          this.flatChPostEqTail[c] &&
+          (!this.chPostEqTailAllowIdle[c] || this.chPostEqTailWakeState[c] !== 0)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    for (let t = 0; t < MAX_ROUTING_TRACKS; t++) {
+      if (this.flatTapeChains[t] && (!this.tapeAllowIdleGate[t] || this.tapeWakeState[t] !== 0)) {
+        return true;
+      }
+    }
+
+    if (this.flatMachineBusLChain && (!this.globalAllowIdleGate[0] || this.globalWakeState[0] !== 0)) {
+      return true;
+    }
+    if (this.flatMachineBusRChain && (!this.globalAllowIdleGate[1] || this.globalWakeState[1] !== 0)) {
+      return true;
+    }
+    if (this.flatMachineAuxChain && (!this.globalAllowIdleGate[2] || this.globalWakeState[2] !== 0)) {
+      return true;
+    }
+    if (
+      this.outputConfig.printMasterInsertsToMixdown &&
+      this.flatMasterChain &&
+      (!this.globalAllowIdleGate[3] || this.globalWakeState[3] !== 0)
+    ) {
+      return true;
+    }
+
+    for (const st of this.activePointStateByPoint.values()) {
+      if (!st.allowIdle || st.wakeState !== 0) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   public getMasterInputLevelL(): number {

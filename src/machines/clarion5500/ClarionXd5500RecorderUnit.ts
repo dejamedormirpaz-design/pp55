@@ -472,6 +472,35 @@ export class ClarionXd5500RecorderUnit {
     return this.channelModes[index] === 'rec';
   }
 
+  public advanceIdleFlashPhase(samples: number): void {
+    this.flashPhaseSamples = (this.flashPhaseSamples + samples) % (this.sampleRate * 60);
+  }
+
+  public isSettled(): boolean {
+    if (!this.powerOn) {
+      return (
+        this.ledMeters[0].isSettled() &&
+        this.ledMeters[1].isSettled() &&
+        this.ledMeters[2].isSettled() &&
+        this.ledMeters[3].isSettled()
+      );
+    }
+    this.transport.fillSnapshot(this.trSnapScratch);
+    if (
+      this.trSnapScratch.state !== 'STOP' ||
+      this.trSnapScratch.headEngagement > 1e-4 ||
+      Math.abs(this.trSnapScratch.linearVelocityMetersPerSec) > 1e-7
+    ) {
+      return false;
+    }
+    return (
+      this.ledMeters[0].isSettled() &&
+      this.ledMeters[1].isSettled() &&
+      this.ledMeters[2].isSettled() &&
+      this.ledMeters[3].isSettled()
+    );
+  }
+
   public isRecordWaitingFlashing(): boolean {
     if (!this.powerOn) return false;
     const st = this.transport.getState();

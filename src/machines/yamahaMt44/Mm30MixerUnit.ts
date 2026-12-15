@@ -798,6 +798,34 @@ export class Mm30MixerUnit {
     this.peakEnvR = 0;
   }
 
+  public isSettled(): boolean {
+    if (
+      !this.bbdEcho.isSettled() ||
+      this.peakEnvL !== 0 ||
+      this.peakEnvR !== 0 ||
+      this.smoothedAuxLevel !== this.auxInLevel ||
+      this.smoothedMasterFader !== this.masterFader ||
+      this.smoothedPhonesLevel !== this.phonesLevel
+    ) {
+      return false;
+    }
+    for (let i = 0; i < 4; i++) {
+      const ch = this.channels[i];
+      if (ch.inputSource !== 'off') {
+        if (
+          this.preamps[i].isOverloadLedLit() ||
+          this.smoothedFaders[i] !== ch.fader ||
+          this.smoothedPans[i] !== ch.pan ||
+          this.smoothedMuteGains[i] !== (ch.mute ? 0 : 1) ||
+          this.smoothedEchoSends[i] !== ch.echoSend
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   /**
    * Procesa una muestra completa a través del mezclador analógico Yamaha MM30.
    * Devuelve referencias a un objeto reutilizable (cero asignaciones por muestra).
@@ -1056,10 +1084,18 @@ export class Mm30MixerUnit {
     // Medidores de bus maestro MM30 (post-Master Fader y post-retornos)
     const absL = Math.abs(stereoOutL);
     const absR = Math.abs(stereoOutR);
-    this.peakEnvL +=
-      (absL - this.peakEnvL) * (absL > this.peakEnvL ? this.meterAttackCoeff : this.meterReleaseCoeff);
-    this.peakEnvR +=
-      (absR - this.peakEnvR) * (absR > this.peakEnvR ? this.meterAttackCoeff : this.meterReleaseCoeff);
+    if (absL === 0 && this.peakEnvL < 1e-12) {
+      this.peakEnvL = 0;
+    } else {
+      this.peakEnvL +=
+        (absL - this.peakEnvL) * (absL > this.peakEnvL ? this.meterAttackCoeff : this.meterReleaseCoeff);
+    }
+    if (absR === 0 && this.peakEnvR < 1e-12) {
+      this.peakEnvR = 0;
+    } else {
+      this.peakEnvR +=
+        (absR - this.peakEnvR) * (absR > this.peakEnvR ? this.meterAttackCoeff : this.meterReleaseCoeff);
+    }
 
     return this.outScratch;
   }

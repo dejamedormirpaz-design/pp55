@@ -68,6 +68,16 @@ export class TapeCueMixer {
     }
   }
 
+  public isSettled(trackCount = 4): boolean {
+    const n = Math.min(MAX_CUE_TRACKS, Math.max(0, trackCount));
+    for (let i = 0; i < n; i++) {
+      if (this.smoothedGains[i] !== this.gains[i] || this.smoothedPans[i] !== this.pans[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public processTracks(t0: number, t1: number, t2: number, t3: number): { cueL: number; cueR: number } {
     this.stepSmoothing(4);
     const out = this.outScratch;

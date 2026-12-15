@@ -64,8 +64,16 @@ export class Mt44FastLedMeter {
 
   public processSample(sample: number): void {
     const abs = Math.abs(Number.isFinite(sample) ? sample : 0);
+    if (abs === 0 && this.peakEnvelope < 1e-12) {
+      this.peakEnvelope = 0;
+      return;
+    }
     const coeff = abs > this.peakEnvelope ? this.attackCoeff : this.releaseCoeff;
     this.peakEnvelope += (abs - this.peakEnvelope) * coeff;
+  }
+
+  public isSettled(): boolean {
+    return this.peakEnvelope === 0;
   }
 
   public getTelemetry(): Mt44FastLedMeterTelemetry {
@@ -911,6 +919,23 @@ export class Mt44RecorderUnit {
 
     out.phonesL = sumPhonesL * this.phonesLevel;
     out.phonesR = sumPhonesR * this.phonesLevel;
+  }
+
+  public isSettled(): boolean {
+    this.transport.fillSnapshot(this.trSnapScratch);
+    if (
+      this.trSnapScratch.state !== 'STOP' ||
+      this.trSnapScratch.headEngagement > 1e-4 ||
+      Math.abs(this.trSnapScratch.linearVelocityMetersPerSec) > 1e-7
+    ) {
+      return false;
+    }
+    return (
+      this.ledMeters[0].isSettled() &&
+      this.ledMeters[1].isSettled() &&
+      this.ledMeters[2].isSettled() &&
+      this.ledMeters[3].isSettled()
+    );
   }
 
   /**
